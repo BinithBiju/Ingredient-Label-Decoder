@@ -16,6 +16,7 @@ import re
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -30,8 +31,23 @@ from PIL import Image, ImageEnhance, ImageOps
 # Streamlit's "Secrets" box instead.
 API_KEY = "PASTE-YOUR-KEY-HERE"
 
-# Tried in order. If one is unavailable or busy, the next one is used.
-MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+# (model, thinking level), tried in order. If one is slow, busy or has reached
+# its limit, the app moves to the next one.
+FAST_MODELS = [("gemini-3.5-flash-lite", "minimal"),
+               ("gemini-3.6-flash", "minimal"),
+               ("gemini-3.8-flash", "low")]
+CAREFUL_MODELS = [("gemini-3.8-flash", "medium"),
+                  ("gemini-3.6-flash", "low"),
+                  ("gemini-3.5-flash-lite", "low")]
+
+# Seconds to wait for the first words before trying the next model.
+FAST_WAIT = 10
+CAREFUL_WAIT = 30
+
+# Optional: your free requests per day (RPD) from Google AI Studio, for example
+# {"gemini-3.5-flash-lite": 100}. The app then shows how many are left.
+DAILY_LIMITS = {}
+USAGE_PAGE = "https://aistudio.google.com/rate-limit"
 
 MAX_IMAGE_SIZE = 1600   # size sent to the AI
 MAX_WORKING_SIZE = 4000  # size kept for cropping, so cropped text stays sharp
@@ -58,9 +74,10 @@ Write plain text with no Markdown symbols (no ** or #). Put each of these
 headings on its own line, with its content on the lines below:
 PRODUCT NAME
 TRAFFIC LIGHT SUMMARY (for example: 🟢 Safe: 5 | 🟡 Caution: 2 | 🔴 Avoid: 1)
-INGREDIENT LIST (one per line, starting with ✅, ⚠️ or ❌, with a short reason)
-HEALTH VERDICT (2-3 simple sentences)
-SMART SWAPS (2 better alternatives)
+INGREDIENT LIST (one per line, starting with ✅, ⚠️ or ❌, with a
+reason of 8 words or fewer)
+HEALTH VERDICT (2 short sentences)
+SMART SWAPS (2 better alternatives, one short line each)
 """
 
 ALLERGY_PROMPT = """
@@ -287,68 +304,117 @@ def clean_report(text):
     return re.sub(r"\*\*|^#+\s*", "", text, flags=re.M).strip()
 
 
-def stream_gemini(image_bytes, prompt, api_key, level, events):
+class Usage:
+    """Counts what this app has used today. Google's free limits reset at
+    midnight Pacific time, which is about 12:30-1:30 pm in India."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.day, self.models = None, {}
+
+    def _model(self, name):
+        today = datetime.now(timezone(timedelta(hours=-8))).date()
+        if today != self.day:
+            self.day, self.models = today, {}
+        return self.models.setdefault(
+            name, {"requests": 0, "tokens": 0, "limit_reached": False})
+
+    def add(self, name, requests=0, tokens=0, limit_reached=None):
+        with self.lock:
+            entry = self._model(name)
+            entry["requests"] += requests
+            entry["tokens"] += tokens
+            if limit_reached is not None:
+                entry["limit_reached"] = limit_reached
+
+    def today(self):
+        with self.lock:
+            self._model(FAST_MODELS[0][0])  # starts a new day if needed
+            return {name: dict(entry) for name, entry in self.models.items()}
+
+
+@st.cache_resource
+def get_usage():
+    """One shared counter for everyone using the app."""
+    return Usage()
+
+
+def stream_gemini(image_bytes, prompt, api_key, model, level, usage, events, stop):
     """Runs in the background and puts the answer into `events` as it arrives."""
+    tokens = 0
     try:
         from google import genai
         from google.genai import types
 
         client = genai.Client(
             api_key=api_key, http_options=types.HttpOptions(timeout=90_000))
-        photo = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
-        config = types.GenerateContentConfig(
-            thinking_config=types.ThinkingConfig(thinking_level=level))
-        last_error = None
-        for model in MODELS:
-            events.put(("start", model))  # clears any half-finished answer
-            got_text = False
-            try:
-                for chunk in client.models.generate_content_stream(
-                        model=model, contents=[photo, prompt], config=config):
-                    if chunk.text:
-                        got_text = True
-                        events.put(("text", chunk.text))
-            except Exception as exc:
-                # 404 = not available, 429 = limit reached, 5xx = Google busy
-                if getattr(exc, "code", None) in (404, 429, 500, 503):
-                    last_error = exc
-                    continue
-                raise
-            if got_text:
-                events.put(("done", None))
-                return
-            last_error = RuntimeError("The AI gave an empty answer. Try a clearer photo.")
-        raise last_error
+        usage.add(model, requests=1)
+        for chunk in client.models.generate_content_stream(
+                model=model,
+                contents=[types.Part.from_bytes(data=image_bytes,
+                                                mime_type="image/jpeg"), prompt],
+                config=types.GenerateContentConfig(
+                    thinking_config=types.ThinkingConfig(thinking_level=level))):
+            details = getattr(chunk, "usage_metadata", None)
+            tokens = getattr(details, "total_token_count", None) or tokens
+            if chunk.text:
+                events.put(("text", chunk.text))
+            if stop.is_set():  # the app has moved on to another model
+                break
+        usage.add(model, tokens=tokens, limit_reached=False)
+        events.put(("done", None))
     except Exception as exc:
+        usage.add(model, tokens=tokens,
+                  limit_reached=True if getattr(exc, "code", None) == 429 else None)
         events.put(("error", exc))
 
 
-def ask_gemini(image_bytes, prompt, api_key, level, on_update):
-    """Get an answer, calling on_update(text_so_far, seconds) while waiting."""
-    events = queue.Queue()
-    threading.Thread(target=stream_gemini, daemon=True,
-                     args=(image_bytes, prompt, api_key, level, events)).start()
-    text, started = "", time.time()
-    while True:
-        try:
-            kind, value = events.get(timeout=0.3)
-        except queue.Empty:
-            kind, value = "wait", None
-        if kind == "start":
-            text = ""
-        elif kind == "text":
-            text += value
-        elif kind == "error":
-            raise value
-        elif kind == "done":
-            return clean_report(text)
-        on_update(clean_report(text), time.time() - started)
+def ask_gemini(image_bytes, prompt, api_key, careful, on_update):
+    """Return (answer, details), calling on_update(text, seconds) while waiting."""
+    models = CAREFUL_MODELS if careful else FAST_MODELS
+    max_wait = CAREFUL_WAIT if careful else FAST_WAIT
+    usage, started, last_error = get_usage(), time.time(), None
+
+    for number, (model, level) in enumerate(models, start=1):
+        events, stop = queue.Queue(), threading.Event()
+        threading.Thread(
+            target=stream_gemini, daemon=True,
+            args=(image_bytes, prompt, api_key, model, level, usage, events, stop),
+        ).start()
+        text, first_words, model_started = "", None, time.time()
+        while True:
+            try:
+                kind, value = events.get(timeout=0.3)
+            except queue.Empty:
+                kind, value = "wait", None
+            now = time.time()
+            if kind == "text":
+                text += value
+                first_words = first_words or now - started
+            elif kind == "done":
+                if text.strip():
+                    return clean_report(text), {
+                        "model": model, "first": first_words, "total": now - started}
+                last_error = RuntimeError(
+                    "The AI gave an empty answer. Try a clearer photo.")
+                break
+            elif kind == "error":
+                # 404 = not available, 429 = limit reached, 5xx = Google busy
+                if getattr(value, "code", None) not in (404, 429, 500, 503, 504):
+                    raise value
+                last_error = value
+                break
+            if not text and number < len(models) and now - model_started > max_wait:
+                stop.set()  # too slow, so try the next model
+                break
+            on_update(clean_report(text), now - started)
+    raise last_error
 
 
 def progress_percent(text, seconds, sections):
     """Before text arrives this is an estimate; after that it counts sections."""
     if not text:
-        return min(10 + int(seconds * 2), 40)
+        return min(10 + int(seconds * 3), 40)
     done = sum(1 for line in text.splitlines() if HEADING.match(line.strip()))
     return min(40 + int(55 * done / sections), 95)
 
@@ -361,7 +427,9 @@ def explain_error(exc):
     if code in (401, 403) or "API key" in str(exc):
         return "Google did not accept the API key. Check that it is copied fully."
     if code == 429:
-        return "The free usage limit is reached. Wait a while and try again."
+        return ("The free usage limit is reached. Wait a minute and try again. If it "
+                "still fails, the daily limit is used up. Open the menu at the top "
+                "left to see your usage.")
     if code in (500, 503):
         return "Google's AI is busy. Wait a minute and try again."
     return f"The scan failed: {exc}"
@@ -443,8 +511,7 @@ def run_analysis(image_bytes, api_key, allergens, careful):
             live.markdown(report_html(text), unsafe_allow_html=True)
 
     try:
-        report = ask_gemini(image_bytes, prompt, api_key,
-                            "medium" if careful else "low", update)
+        report, details = ask_gemini(image_bytes, prompt, api_key, careful, update)
     except Exception as exc:
         st.error(explain_error(exc))
         return
@@ -452,6 +519,7 @@ def run_analysis(image_bytes, api_key, allergens, careful):
         bar.empty()
         live.empty()
     st.session_state.report = report
+    st.session_state.details = details
     st.session_state.sent_image = image_bytes
     history = st.session_state.setdefault("history", [])
     history.insert(0, (time.strftime("Scan %H:%M:%S"), report))
@@ -461,6 +529,10 @@ def run_analysis(image_bytes, api_key, allergens, careful):
 def show_report(report, api_key):
     st.markdown(report_html(report), unsafe_allow_html=True)
     st.info(DISCLAIMER)
+    details = st.session_state.get("details")
+    if details:
+        st.caption(f"⏱️ {details['total']:.0f}s in total, first words after "
+                   f"{details['first']:.0f}s ({details['model']})")
     st.download_button("💾 Save report", f"{report}\n\n{DISCLAIMER}",
                        file_name="ingredient_report.txt")
 
@@ -473,8 +545,8 @@ def show_report(report, api_key):
         prompt = QUESTION_PROMPT.format(question=question.strip(), report=report)
         with st.spinner("Finding the answer..."):
             try:
-                st.session_state.answer = ask_gemini(
-                    st.session_state.sent_image, prompt, api_key, "low",
+                st.session_state.answer, _ = ask_gemini(
+                    st.session_state.sent_image, prompt, api_key, False,
                     lambda text, seconds: None)
             except Exception as exc:
                 st.error(explain_error(exc))
@@ -492,6 +564,31 @@ def show_history():
         for title, report in history:
             with st.expander(title):
                 st.markdown(report_html(report), unsafe_allow_html=True)
+
+
+def show_usage():
+    """The side menu: what this app has used today."""
+    models = get_usage().today()
+    with st.sidebar:
+        st.header("📊 Usage today")
+        st.metric("Tokens used", f"{sum(m['tokens'] for m in models.values()):,}")
+        st.metric("Requests sent", sum(m["requests"] for m in models.values()))
+        for name, entry in models.items():
+            limit = DAILY_LIMITS.get(name)
+            if not entry["requests"] and not limit:
+                continue
+            st.markdown(f"**{name}**")
+            if entry["limit_reached"]:
+                st.error("Google says a limit is reached.")
+            line = f"{entry['requests']} requests, {entry['tokens']:,} tokens"
+            if limit:
+                left = max(limit - entry["requests"], 0)
+                st.progress(min(entry["requests"] / limit, 1.0))
+                line += f", about {left} of {limit} requests left"
+            st.caption(line)
+        st.link_button("See my real limits in AI Studio", USAGE_PAGE)
+        st.caption("This counts only this app, and restarts if the app sleeps or "
+                   "reboots. Daily limits reset around 12:30-1:30 pm India time.")
 
 
 def scan_screen(api_key):
@@ -529,7 +626,8 @@ def scan_screen(api_key):
 
 
 def main():
-    st.set_page_config(page_title="Ingredient Label Decoder", page_icon="🔍")
+    st.set_page_config(page_title="Ingredient Label Decoder", page_icon="🔍",
+                       initial_sidebar_state="collapsed")
     st.title("🔍 Ingredient Label Decoder")
     st.write("Take a clear photo of the ingredient list on a food packet.")
 
@@ -539,6 +637,7 @@ def main():
                  "Secrets. On a laptop: paste it in the API_KEY line in app.py.")
     scan_screen(api_key)
     show_history()
+    show_usage()  # last, so it includes the scan that just finished
 
 
 if __name__ == "__main__":
